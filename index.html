@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shop Timeclock</title>
+<style>
+:root{--bg:#e8ebee;--card:#fff;--ink:#1b2430;--mut:#5d6b7a;--line:#cdd3da;--acc:#0f6e6e;--accT:#fff;--warn:#b7791f;--bad:#b42318;--ok:#2f7d4f}
+@media(prefers-color-scheme:dark){:root{--bg:#171c22;--card:#212830;--ink:#e6eaee;--mut:#98a5b3;--line:#35404b;--acc:#4fb3b3;--accT:#0b1a1a;--warn:#e0a640;--bad:#f0877c;--ok:#6cc08d}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:760px;margin:0 auto;padding:12px 14px 60px}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 0}
+header b{font:700 1.25rem/1.1 "Bahnschrift","Arial Narrow",system-ui,sans-serif;flex:1}
+h2,h3{margin:.2em 0 .4em;font-family:"Bahnschrift","Arial Narrow",system-ui,sans-serif}
+.mut{color:var(--mut);margin:.2em 0}
+.card,.row{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:12px 14px;margin:0 0 10px}
+.run{border-left:6px solid var(--acc)}
+.big{font:700 2.4rem/1 "Bahnschrift","Arial Narrow",system-ui,sans-serif;margin:.2em 0 .5em}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.row>div{flex:1;min-width:160px}
+.row .acts{display:flex;gap:8px;flex:0 0 auto;flex-wrap:wrap}
+button,select,input,textarea{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:5px;padding:9px 11px;min-height:44px}
+button{cursor:pointer;font-weight:600}
+button.pri{background:var(--acc);color:var(--accT);border-color:var(--acc)}
+:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+label{display:block;margin:.5em 0;color:var(--mut);font-size:.9rem}
+label input,label textarea{display:block;width:100%;margin-top:3px;color:var(--ink)}
+form.inline{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+form.inline input,form.inline select{flex:1;min-width:120px}
+nav{display:flex;gap:6px;overflow-x:auto;margin-bottom:12px}
+nav button{white-space:nowrap}
+nav button[aria-current=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden;margin:6px 0 2px}
+.bar i{display:block;height:100%;background:var(--ok)}
+.bar.warn i{background:var(--warn)}.bar.bad i{background:var(--bad)}
+.tag.warn{color:var(--warn)}.tag.bad{color:var(--bad)}.tag{font-weight:600}
+table{width:100%;border-collapse:collapse}
+td,th{text-align:left;padding:7px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+.scroll{overflow-x:auto}
+#msg{min-height:1.4em;color:var(--bad);font-weight:600}
+.code{font:700 1.3rem monospace;letter-spacing:.08em}
+</style>
+</head>
+<body>
+<main><div id="app"></div><p id="msg" role="status"></p></main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script>
+// 1. Paste your project's values from Supabase: Project Settings > API.
+const SUPABASE_URL = 'PASTE_PROJECT_URL';
+const SUPABASE_KEY = 'PASTE_ANON_PUBLIC_KEY';
+
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const $ = s => document.querySelector(s), app = $('#app');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const say = t => { $('#msg').textContent = t || ''; };
+const fmt = ms => { const m = Math.max(0, Math.floor(ms / 6e4)); return Math.floor(m / 60) + 'h ' + String(m % 60).padStart(2, '0') + 'm'; };
+let S = { tab: 'jobs' }, tick;
+
+async function load() {
+  say();
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) return authView();
+  S.uid = session.user.id;
+  const { data: m, error } = await sb.from('members').select('*').eq('user_id', S.uid).limit(1);
+  if (error) return say(error.message);
+  if (!m.length) return joinView();
+  S.me = m[0]; S.mgr = ['owner', 'manager'].includes(S.me.role);
+  if (S.mgr && !S.tabSet) { S.tab = 'jobs'; S.tabSet = 1; }
+  if (!S.mgr) S.tab = 'me';
+  await refresh();
+}
+
+async function refresh() {
+  const sid = S.me.shop_id;
+  const q = [
+    sb.from('shops').select('*').eq('id', sid).single(),
+    sb.from('jobs').select('*').eq('shop_id', sid).order('created_at', { ascending: false }),
+    sb.from('time_entries').select('*').eq('shop_id', sid).order('started_at', { ascending: false }).limit(500)
+  ];
+  q.push(S.mgr ? sb.from('members').select('*').eq('shop_id', sid).order('name') : sb.rpc('job_hours'));
+  const r = await Promise.all(q);
+  const bad = r.find(x => x.error); if (bad) return say(bad.error.message);
+  S.shop = r[0].data; S.jobs = r[1].data; S.ent = r[2].data; S.team = S.mgr ? r[3].data : [S.me];
+  S.hrs = S.mgr ? null : Object.fromEntries((r[3].data || []).map(x => [x.job_id, Number(x.hours)]));
+  S.open = S.ent.find(e => e.user_id === S.uid && !e.ended_at);
+  live();
+  render();
+}
+
+// Live updates: refresh when the database changes, but never while someone is typing.
+const typing = () => app.contains(document.activeElement) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
+let bt, poll;
+const bump = () => { clearTimeout(bt); bt = setTimeout(() => typing() ? bump() : refresh(), 800); };
+function live() {
+  if (!S.ch) {
+    const id = S.me.shop_id;
+    S.ch = sb.channel('shop-' + id);
+    for (const t of ['jobs', 'time_entries', 'members']) S.ch.on('postgres_changes', { event: '*', schema: 'public', table: t, filter: 'shop_id=eq.' + id }, bump);
+    S.ch.on('postgres_changes', { event: '*', schema: 'public', table: 'shops', filter: 'id=eq.' + id }, bump);
+    S.ch.subscribe();
+  }
+  // Backup check for changes a worker's privacy rules hide from the live feed.
+  poll = poll || setInterval(() => { if (S.me && !document.hidden) bump(); }, 60000);
+}
+
+function authView() {
+  app.innerHTML = `<header><b>Shop Timeclock</b></header><form class="card" data-f="auth"><h2>Sign in</h2>
+  <label>Email<input name="email" type="email" required autocomplete="email"></label>
+  <label>Password<input name="password" type="password" minlength="6" required autocomplete="current-password"></label>
+  <div class="row" style="border:0;padding:0;margin:0"><button class="pri" value="in">Sign in</button><button value="up">Create login</button></div></form>`;
+}
+
+function joinView() {
+  app.innerHTML = `<header><b>Welcome</b><button data-a="out">Sign out</button></header>
+  <form class="card" data-f="create"><h2>Start a new shop</h2>
+  <label>Shop name<input name="shop" required></label><label>Your name<input name="name" required></label>
+  <button class="pri">Create shop</button></form>
+  <form class="card" data-f="join"><h2>Join your shop</h2><p class="mut">Ask the owner for the shop code.</p>
+  <label>Shop code<input name="code" required autocapitalize="none"></label><label>Your name<input name="name" required></label>
+  <button class="pri">Join shop</button></form>`;
+}
+
+const warn = j => {
+  const b = Number(j.budget_hours); if (!b) return '';
+  const p = used(j) / b;
+  return p >= 1 ? '<p class="tag bad">This job is over budget. Let your manager know.</p>'
+    : p >= .5 ? '<p class="tag warn">This job is past the halfway point of its budget.</p>' : '';
+};
+const used = j => S.hrs ? Number(S.hrs[j.id] || 0) : S.ent.filter(e => e.job_id === j.id).reduce((t, e) => t + ((e.ended_at ? new Date(e.ended_at) : Date.now()) - new Date(e.started_at)), 0) / 36e5;
+
+function jobRow(j, acts, showUsed) {
+  let meter = '', b = Number(j.budget_hours);
+  if (b) {
+    const u = showUsed ? used(j) : 0, p = u / b, c = p >= 1 ? 'bad' : p >= .5 ? 'warn' : '';
+    meter = showUsed
+      ? `<div class="bar ${c}"><i style="width:${Math.min(100, p * 100)}%"></i></div><span class="mut">${u.toFixed(1)} of ${b} hrs</span> ${p >= 1 ? '<span class="tag bad">Over budget</span>' : p >= .5 ? '<span class="tag warn">Halfway</span>' : ''}`
+      : `<span class="mut">Budget ${b} hrs</span>`;
+  }
+  return `<div class="row"><div><b>${esc(j.title)}</b>${j.status === 'done' ? ' <span class="mut">(done)</span>' : ''}<br>${meter}</div><div class="acts">${acts}</div></div>`;
+}
+
+function workView() {
+  const mine = S.jobs.filter(j => j.status === 'open' && j.assigned_to === S.uid);
+  const free = S.shop.self_assign ? S.jobs.filter(j => j.status === 'open' && !j.assigned_to) : [];
+  let h = '';
+  if (S.open) {
+    const j = S.jobs.find(x => x.id === S.open.job_id);
+    h += `<section class="card run"><p class="mut">Clocked in${j ? ' on' : ''}</p><h2>${j ? esc(j.title) : 'Shift, no job'}</h2>${j ? warn(j) : ''}<p class="big" id="el"></p>
+    <label>Work notes${j ? ' (required)' : ''}<textarea id="notes" rows="3">${esc(S.open.notes)}</textarea></label>
+    <label>Materials used${j ? ' (required)' : ''}<input id="mats" value="${esc(S.open.materials)}"></label>
+    <button class="pri" data-a="clockout">Clock out</button></section>`;
+  } else {
+    h += `<section class="card"><h2>Clock in</h2><button class="pri" data-a="clockin">Start shift, no job</button></section>`;
+  }
+  const go = j => S.open ? '' : `<button class="pri" data-a="clockin" data-id="${j.id}">Clock in</button>`;
+  h += `<h3>My jobs</h3>` + (mine.length ? mine.map(j => jobRow(j, go(j), true)).join('') : `<p class="mut">Nothing assigned to you yet.</p>`);
+  if (free.length) h += `<h3>Open jobs</h3>` + free.map(j => jobRow(j, `<button data-a="take" data-id="${j.id}">Take job</button>`, true)).join('');
+  return h;
+}
+
+const DAYS = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+const TZ = [['America/New_York', 'Eastern'], ['America/Chicago', 'Central'], ['America/Denver', 'Mountain'], ['America/Phoenix', 'Arizona'], ['America/Los_Angeles', 'Pacific'], ['America/Anchorage', 'Alaska'], ['Pacific/Honolulu', 'Hawaii']];
+const sched = m => `<div style="flex-basis:100%;display:flex;gap:8px;flex-wrap:wrap;align-items:center"><span class="mut">Schedule</span>
+  <input type="time" data-c="ss" data-id="${m.user_id}" value="${(m.sched_start || '').slice(0, 5)}" aria-label="Scheduled start time" style="width:130px">
+  <input type="time" data-c="se" data-id="${m.user_id}" value="${(m.sched_end || '').slice(0, 5)}" aria-label="Scheduled end time" style="width:130px">
+  ${DAYS.map((d, i) => `<label style="margin:0;display:flex;align-items:center;gap:2px"><input type="checkbox" data-c="sd" data-d="${i + 1}" data-id="${m.user_id}" ${(m.sched_days || []).includes(i + 1) ? 'checked' : ''} style="width:22px;min-height:22px">${d}</label>`).join('')}</div>`;
+const who = id => (S.team.find(m => m.user_id === id) || {}).name || 'Unknown';
+const opts = sel => `<option value="">Unassigned</option>` + S.team.map(m => `<option value="${m.user_id}" ${m.user_id === sel ? 'selected' : ''}>${esc(m.name)}</option>`).join('');
+
+function mgrView() {
+  const tabs = [['jobs', 'Jobs'], ['hours', 'Hours'], ['team', 'Team'], ['set', 'Settings'], ['me', 'My clock']];
+  let h = `<nav>${tabs.map(([k, n]) => `<button data-a="tab" data-id="${k}" ${S.tab === k ? 'aria-current="true"' : ''}>${n}</button>`).join('')}</nav>`;
+  if (S.tab === 'jobs') {
+    h += `<form class="inline" data-f="job"><input name="title" placeholder="Job title" required><input name="budget" type="number" step="0.25" min="0" placeholder="Budget hrs"><select name="who">${opts()}</select><button class="pri">Add job</button></form>`;
+    h += S.jobs.length ? S.jobs.map(j => jobRow(j,
+      `<select data-c="assign" data-id="${j.id}" aria-label="Assign job">${opts(j.assigned_to)}</select><button data-a="${j.status === 'open' ? 'done' : 'reopen'}" data-id="${j.id}">${j.status === 'open' ? 'Mark done' : 'Reopen'}</button>`, true)).join('')
+      : `<p class="mut">No jobs yet. Add your first one above.</p>`;
+  } else if (S.tab === 'hours') {
+    const wk = Date.now() - 7 * 864e5, tot = {};
+    S.ent.filter(e => new Date(e.started_at) > wk).forEach(e => { tot[e.user_id] = (tot[e.user_id] || 0) + ((e.ended_at ? new Date(e.ended_at) : Date.now()) - new Date(e.started_at)); });
+    h += `<h3>Last 7 days</h3><div class="card"><table>${S.team.map(m => `<tr><td>${esc(m.name)}</td><td>${fmt(tot[m.user_id] || 0)}</td></tr>`).join('')}</table></div>`;
+    h += `<h3>Recent entries</h3><div class="card scroll"><table><tr><th>Who</th><th>Job</th><th>Start</th><th>Time</th><th>Notes and materials</th></tr>${S.ent.slice(0, 40).map(e => {
+      const j = S.jobs.find(x => x.id === e.job_id);
+      return `<tr><td>${esc(who(e.user_id))}</td><td>${j ? esc(j.title) : '-'}</td><td>${new Date(e.started_at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</td><td>${e.ended_at ? fmt(new Date(e.ended_at) - new Date(e.started_at)) : 'Running'}</td><td>${esc([e.notes, e.materials].filter(Boolean).join(' / '))}</td></tr>`;
+    }).join('')}</table></div>`;
+  } else if (S.tab === 'team') {
+    h += `<div class="card"><p class="mut">Shop code for new employees (${S.team.length} of 10 used)</p><p class="code">${esc(S.shop.join_code)}</p></div>`;
+    h += S.team.map(m => `<div class="row"><div><b>${esc(m.name)}</b></div><div class="acts">
+      ${m.role === 'owner' ? '<span class="mut">Owner</span>' : `<select data-c="role" data-id="${m.user_id}" aria-label="Role"><option value="worker" ${m.role === 'worker' ? 'selected' : ''}>Worker</option><option value="manager" ${m.role === 'manager' ? 'selected' : ''}>Manager</option></select>`}
+      <input data-c="pay" data-id="${m.user_id}" type="number" step="0.25" min="0" placeholder="Pay/hr" value="${m.pay_rate ?? ''}" style="width:100px" aria-label="Pay rate per hour">
+      ${m.role === 'owner' ? '' : `<button data-a="remove" data-id="${m.user_id}">Remove</button>`}</div>${sched(m)}</div>`).join('');
+  } else if (S.tab === 'set') {
+    h += `<div class="card"><label style="display:flex;gap:10px;align-items:center;color:var(--ink)"><input type="checkbox" data-c="selfassign" ${S.shop.self_assign ? 'checked' : ''} style="width:24px;min-height:24px">Let workers take unassigned jobs themselves</label>
+    <p class="mut">Off by default. When off, only managers hand out work.</p></div>
+    <div class="card"><label>Shop time zone<select data-c="tz">${TZ.map(([v, n]) => `<option value="${v}" ${S.shop.tz === v ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+    <p class="mut">Schedules and reminders use this clock. Set each person's times on the Team tab. They get an email if they haven't clocked in by their start time, or are still clocked in at their end time.</p></div>`;
+  } else h += workView();
+  return h;
+}
+
+function render() {
+  clearInterval(tick);
+  const bar = `<header><b>${esc(S.shop.name)}</b><span class="mut">${esc(S.me.name)}, ${S.me.role}</span><button data-a="out">Sign out</button></header>`;
+  const keep = $('#notes') ? [$('#notes').value, $('#mats').value] : null;
+  app.innerHTML = bar + (S.mgr ? mgrView() : workView());
+  if (keep && $('#notes')) { $('#notes').value = keep[0]; $('#mats').value = keep[1]; }
+  if (S.open && $('#el')) { const t = () => { const el = $('#el'); if (el) el.textContent = fmt(Date.now() - new Date(S.open.started_at)); }; t(); tick = setInterval(t, 15000); }
+}
+
+async function run(p) { const { error } = await p; if (error) say(error.message); else say(); return !error; }
+
+document.addEventListener('click', async e => {
+  const b = e.target.closest('button[data-a]'); if (!b) return;
+  const a = b.dataset.a, id = b.dataset.id;
+  if (a === 'tab') { S.tab = id; return render(); }
+  if (a === 'out') { await sb.removeAllChannels(); await sb.auth.signOut(); S = { tab: 'jobs' }; return load(); }
+  if (a === 'clockin') await run(sb.from('time_entries').insert({ shop_id: S.me.shop_id, user_id: S.uid, job_id: id || null }));
+  if (a === 'clockout') {
+    const n = $('#notes').value.trim(), mt = $('#mats').value.trim();
+    if (S.open.job_id && (!n || !mt)) return say('Add your work notes and materials used before clocking out. Type "none" if you used no materials.');
+    await run(sb.from('time_entries').update({ ended_at: new Date().toISOString(), notes: n, materials: mt }).eq('id', S.open.id));
+  }
+  if (a === 'take') await run(sb.from('jobs').update({ assigned_to: S.uid }).eq('id', id));
+  if (a === 'done' || a === 'reopen') await run(sb.from('jobs').update({ status: a === 'done' ? 'done' : 'open' }).eq('id', id));
+  if (a === 'remove') { if (!confirm('Remove this person from the shop?')) return; await run(sb.from('members').delete().eq('shop_id', S.me.shop_id).eq('user_id', id)); }
+  refresh();
+});
+
+document.addEventListener('change', async e => {
+  const t = e.target, c = t.dataset.c, id = t.dataset.id; if (!c) return;
+  if (c === 'assign') await run(sb.from('jobs').update({ assigned_to: t.value || null }).eq('id', id));
+  if (c === 'role') await run(sb.from('members').update({ role: t.value }).eq('shop_id', S.me.shop_id).eq('user_id', id));
+  if (c === 'pay') await run(sb.from('members').update({ pay_rate: t.value === '' ? null : t.value }).eq('shop_id', S.me.shop_id).eq('user_id', id));
+  if (c === 'ss' || c === 'se') await run(sb.from('members').update({ [c === 'ss' ? 'sched_start' : 'sched_end']: t.value || null }).eq('shop_id', S.me.shop_id).eq('user_id', id));
+  if (c === 'sd') {
+    const set = new Set(S.team.find(x => x.user_id === id).sched_days || []);
+    t.checked ? set.add(+t.dataset.d) : set.delete(+t.dataset.d);
+    await run(sb.from('members').update({ sched_days: [...set].sort() }).eq('shop_id', S.me.shop_id).eq('user_id', id));
+  }
+  if (c === 'tz') await run(sb.from('shops').update({ tz: t.value }).eq('id', S.me.shop_id));
+  if (c === 'selfassign') await run(sb.from('shops').update({ self_assign: t.checked }).eq('id', S.me.shop_id));
+  refresh();
+});
+
+document.addEventListener('submit', async e => {
+  e.preventDefault();
+  const f = e.target, k = f.dataset.f, d = Object.fromEntries(new FormData(f));
+  if (k === 'auth') {
+    if (e.submitter.value === 'up') {
+      const { data, error } = await sb.auth.signUp({ email: d.email, password: d.password });
+      if (error) return say(error.message);
+      if (!data.session) return say('Check your email to confirm your login, then sign in.');
+    } else {
+      const { error } = await sb.auth.signInWithPassword({ email: d.email, password: d.password });
+      if (error) return say(error.message);
+    }
+    return load();
+  }
+  if (k === 'create' && await run(sb.rpc('create_shop', { shop_name: d.shop, my_name: d.name }))) return load();
+  if (k === 'join' && await run(sb.rpc('join_shop', { code: d.code, my_name: d.name }))) return load();
+  if (k === 'job') { if (await run(sb.from('jobs').insert({ shop_id: S.me.shop_id, title: d.title, budget_hours: d.budget || null, assigned_to: d.who || null }))) refresh(); }
+});
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S.me) refresh(); });
+load();
+</script>
+</body>
+</html>
